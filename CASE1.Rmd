@@ -1,0 +1,324 @@
+---
+title: "WGCNA"
+author: "Faris Alhumaid"
+date: "2025-01-12"
+output: html_document
+---
+
+## R Markdown
+
+```{r include=FALSE}
+library(WGCNA)
+library(DESeq2)
+library(GEOquery)
+library(tidyverse)
+library(CorLevelPlot)
+library(gridExtra)
+```
+allow multi-threading
+```{r}
+allowWGCNAThreads()
+
+```
+
+Fetch Data & Extracting metadata
+```{r}
+data <- read.delim('GSE152418_p20047_Study1_RawCounts.txt')
+geo_id <- "GSE152418"
+gse <- getGEO(geo_id, GSEMatrix = TRUE)
+phenotypeData <- pData(phenoData(gse[[1]]))
+```
+
+
+```{r}
+head(phenotypeData)
+```
+# Preparing the data
+
+We need only the following columns, which are important
+```{r}
+phenotypeData <- phenotypeData[,c(1,2,46:50)]
+```
+
+We need to match the 'data' data frame. ENSEMBLID is gene ids, and columns are the samples.
+
+We need to make a new data farme mergind the two data sets.
+```{r}
+data <- data %>%
+  gather(key = 'samples', value = 'counts', -ENSEMBLID) %>%
+  mutate(samples = gsub('\\.', '-', samples)) %>% #to make it identical in both data sets
+  inner_join(., phenotypeData, by = c('samples' = 'title')) %>%
+  select(1,3,4) %>%
+  spread(key = 'geo_accession', value = 'counts') %>%
+  column_to_rownames(var = 'ENSEMBLID')
+  
+```
+
+##include this data set in the report.
+
+```{r}
+head(data)
+```
+# Quality control
+detecting outlier genes and samples and exluding them from the data sets
+``` {r}
+gsg <- goodSamplesGenes(t(data)) # a method from WGCNA
+summary(gsg)
+gsg$allOK #Flase meand the data set did not pass the test, therefore outlier genes and smaples still exists.
+```
+```{r}
+table(gsg$goodGenes)
+table(gsg$goodSamples)
+```
+This indicates that 6905 are outliers
+
+```{r}
+data <- data[gsg$goodGenes == TRUE,] #removing the outlier genes
+```
+
+## include this plot in the report.
+
+For detecting outlier samples we are using the hierarchical cluster analysis
+```{r}
+htree <- hclust(dist(t(data)), method = "average")
+plot(htree)
+```
+excluding outlier samples
+```{r}
+samples.to.be.excluded <- c('GSM4615000', 'GSM4614993', 'GSM4614995')
+data.subset <- data[,!(colnames(data) %in% samples.to.be.excluded)]
+# data.subset after removing outlier genes and samples.
+```
+
+now we need also to remove the outliers samples from the phenotype data.
+```{r}
+colData <- phenotypeData %>% 
+  filter(!row.names(.) %in% samples.to.be.excluded)
+```
+
+Columns in the data set needs to be adjusted
+
+```{r}
+names(colData) <- gsub(':ch1', '', names(colData))
+names(colData) <- gsub('\\s', '_', names(colData))
+```
+
+```{r}
+all(rownames(colData) %in% colnames(data.subset))
+all(rownames(colData) == colnames(data.subset))
+```
+
+# Normalization
+
+now we need to set up the data structure required for differential expression analysis using DESeq2.
+
+```{r}
+dds <- DESeqDataSetFromMatrix(countData = data.subset, colData = colData, design = ~ 1)
+```
+
+## why this part??
+remove all genes with counts < 15 in more than 75% of samples (31*0.75=23.25)
+suggested by WGCNA on RNAseq FAQ
+```{r}
+dds75 <- dds[rowSums(counts(dds) >= 15) >= 24,]
+```
+
+```{r}
+dds_norm <- vst(dds75) #variance stabilization
+
+
+# get normalized counts
+norm.counts <- assay(dds_norm) %>% 
+  t() #for WGCNA analysis we need to reverse the columns and rows.
+```
+
+# Network construction (Scale free topology)
+
+this comes after the decession of which thresholding method you follow
+
+```{r}
+power <- c(c(1:10), seq(from = 12, to = 50, by = 2)) #a vector of powers of which the network must be calculated
+```
+
+```{r}
+#  network topology analysis function, The aim is to help with picking an appropriate soft-thresholding power for network construction.
+sft <- pickSoftThreshold(norm.counts,
+                  powerVector = power,
+                  networkType = "signed",
+                  verbose = 5)
+```
+
+```{r}
+sft.data <- sft$fitIndices #many matrices are calculated and we need only the r.sqr and the mean connectivity 
+```
+
+## include this plot 
+
+```{r}
+# visualization to pick power
+
+a1 <- ggplot(sft.data, aes(Power, SFT.R.sq, label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  geom_hline(yintercept = 0.8, color = 'red') +
+  labs(x = 'Power', y = 'Scale free topology model fit, signed R^2') +
+  theme_classic()
+
+
+a2 <- ggplot(sft.data, aes(Power, mean.k., label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  labs(x = 'Power', y = 'Mean Connectivity') +
+  theme_classic()
+  
+
+grid.arrange(a1, a2, nrow = 2)
+```
+WGCNA requires numeric data to calculate correlations and construct the adjacency matrix.
+
+```{r}
+norm.counts[] <- sapply(norm.counts, as.numeric)
+
+soft_power <- 18
+temp_cor <- cor # Saves the base R cor function to temp_cor and replaces it with WGCNA::cor, which is more robust and efficient for large datasets.
+cor <- WGCNA::cor # a correlation function from WGCNA package
+```
+
+```{r}
+allowWGCNAThreads()
+```
+
+
+```{r}
+#This function performs automatic network construction and module detection on large expression datasets in a block-wise manner.
+bwnet <- blockwiseModules(norm.counts,
+                 maxBlockSize = 14000,
+                 TOMType = "signed",
+                 power = soft_power,
+                 mergeCutHeight = 0.25,
+                 numericLabels = FALSE,
+                 randomSeed = 1234,
+                 verbose = 3)
+```
+```{r}
+cor <- temp_cor
+```
+
+```{r}
+# 5. Module Eigengenes ---------------------------------------------------------
+module_eigengenes <- bwnet$MEs
+
+
+# Print out a preview
+head(module_eigengenes)
+```
+
+## Include this tanble.
+
+colors are the names of the model eigen genes
+```{r}
+table(bwnet$unmergedColors) #grouping genes based on their co-expression patters in modules
+table(bwnet$colors) #merging similar modules
+```
+```{r}
+# Plot the dendrogram and the module colors before and after merging underneath
+plotDendroAndColors(bwnet$dendrograms[[1]], cbind(bwnet$unmergedColors, bwnet$colors),
+                    c("unmerged", "merged"),
+                    dendroLabels = FALSE,
+                    addGuide = TRUE,
+                    hang= 0.03,
+                    guideHang = 0.05)
+```
+
+# Relating modules to Traits
+we need to find which of the modules have significant association with the traits of interest.In other words, genes or cluster of genes that have significant association with patients having COVID-19.
+
+According to to the initial question (what are the genes or cluster of genes that are associated with disease state of COVID-19) cases 
+```{r}
+# we need the most two important columns from the clinical data set, which are disease state and severity.
+traits <- colData %>% 
+  mutate(disease_state_bin = ifelse(grepl('COVID', disease_state), 1, 0)) %>%
+  select(8)
+```
+
+```{r}
+# binarize categorical variables
+
+colData$severity <- factor(colData$severity, levels = c("Healthy", "Convalescent", "ICU", "Moderate", "Severe"))
+
+severity.out <- binarizeCategoricalColumns(colData$severity,
+                           includePairwise = FALSE,
+                           includeLevelVsAll = TRUE,
+                           minCount = 1)
+
+
+traits <- cbind(traits, severity.out)
+
+```
+Now we need to correlate the traits with the gene expression matrix using a correlation method.
+
+```{r}
+module.trait.corr <- cor(module_eigengenes, traits, use = 'p')
+nSamples <- nrow(norm.counts)
+module.trait.corr.pvals <- corPvalueStudent(module.trait.corr, nSamples)
+#this matrix makes as see how modules are related to clinical traits
+```
+
+```{r}
+heatmap.data <- merge(module_eigengenes, traits, by = 'row.names')
+
+head(heatmap.data)
+```
+
+
+```{r}
+heatmap.data <- heatmap.data %>% 
+  column_to_rownames(var = 'Row.names')
+
+
+
+
+CorLevelPlot(heatmap.data,
+             x = names(heatmap.data)[18:22],
+             y = names(heatmap.data)[1:17],
+             col = c("blue1", "skyblue", "white", "pink", "red"))
+
+```
+the level of significance is indicated by the level of astrects. What are the genes or cluster of genes that has significant association with covid-19 individuals. 
+
+```{r}
+module.gene.mapping <- as.data.frame(bwnet$colors)
+module.gene.mapping %>% 
+  filter(`bwnet$colors` == 'turquoise') %>% 
+  rownames()
+
+```
+
+```{r}
+module.membership.measure <- cor(module_eigengenes, norm.counts, use = 'p')
+module.membership.measure.pvals <- corPvalueStudent(module.membership.measure, nSamples)
+
+
+module.membership.measure.pvals[1:10,1:10]
+```
+
+
+```{r}
+# Calculate the gene significance and associated p-values
+
+gene.signf.corr <- cor(norm.counts, traits$data.Severe.vs.all, use = 'p')
+gene.signf.corr.pvals <- corPvalueStudent(gene.signf.corr, nSamples)
+
+
+top.genes <- gene.signf.corr.pvals %>% 
+  as.data.frame() %>% 
+  arrange(V1) %>% 
+  head(25) # the genes which are assoiated with severse covid-19 cases
+
+```
+
+
+```{r}
+head(top.genes)
+```
+
