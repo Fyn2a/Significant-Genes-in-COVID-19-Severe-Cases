@@ -37,18 +37,21 @@ head(phenotypeData)
 
 We need only the following columns, which are important
 ```{r}
+# NOTE: positional selection tied to GSE152418's pData layout
+# (1 = title, 2 = geo_accession, 46:50 = the characteristics_ch1 columns).
+# It will misalign if GEO returns the metadata in a different column order.
 phenotypeData <- phenotypeData[,c(1,2,46:50)]
 ```
 
 We need to match the 'data' data frame. ENSEMBLID is gene ids, and columns are the samples.
 
-We need to make a new data farme mergind the two data sets.
+We need to make a new data frame merging the two data sets.
 ```{r}
 data <- data %>%
   gather(key = 'samples', value = 'counts', -ENSEMBLID) %>%
   mutate(samples = gsub('\\.', '-', samples)) %>% #to make it identical in both data sets
   inner_join(., phenotypeData, by = c('samples' = 'title')) %>%
-  select(1,3,4) %>%
+  select(1,3,4) %>% # keep ENSEMBLID, counts, geo_accession (positional; input-order dependent)
   spread(key = 'geo_accession', value = 'counts') %>%
   column_to_rownames(var = 'ENSEMBLID')
   
@@ -60,11 +63,11 @@ data <- data %>%
 head(data)
 ```
 # Quality control
-detecting outlier genes and samples and exluding them from the data sets
+detecting outlier genes and samples and excluding them from the data sets
 ``` {r}
 gsg <- goodSamplesGenes(t(data)) # a method from WGCNA
 summary(gsg)
-gsg$allOK #Flase meand the data set did not pass the test, therefore outlier genes and smaples still exists.
+gsg$allOK #False means the data set did not pass the test, therefore outlier genes and samples still exist.
 ```
 ```{r}
 table(gsg$goodGenes)
@@ -113,6 +116,10 @@ all(rownames(colData) == colnames(data.subset))
 now we need to set up the data structure required for differential expression analysis using DESeq2.
 
 ```{r}
+# ensure the count columns are in the same order as the colData rows before
+# building the DESeq2 object (DESeq2 requires an exact, ordered match)
+data.subset <- data.subset[, rownames(colData)]
+
 dds <- DESeqDataSetFromMatrix(countData = data.subset, colData = colData, design = ~ 1)
 ```
 
@@ -134,7 +141,7 @@ norm.counts <- assay(dds_norm) %>%
 
 # Network construction (Scale free topology)
 
-this comes after the decession of which thresholding method you follow
+this comes after the decision of which thresholding method you follow
 
 ```{r}
 power <- c(c(1:10), seq(from = 12, to = 50, by = 2)) #a vector of powers of which the network must be calculated
@@ -217,7 +224,7 @@ head(module_eigengenes)
 
 colors are the names of the model eigen genes
 ```{r}
-table(bwnet$unmergedColors) #grouping genes based on their co-expression patters in modules
+table(bwnet$unmergedColors) #grouping genes based on their co-expression patterns in modules
 table(bwnet$colors) #merging similar modules
 ```
 ```{r}
@@ -238,7 +245,7 @@ According to to the initial question (what are the genes or cluster of genes tha
 # we need the most two important columns from the clinical data set, which are disease state and severity.
 traits <- colData %>% 
   mutate(disease_state_bin = ifelse(grepl('COVID', disease_state), 1, 0)) %>%
-  select(8)
+  select(disease_state_bin) # was select(8); by-name is robust to column count
 ```
 
 ```{r}
@@ -278,19 +285,26 @@ heatmap.data <- heatmap.data %>%
 
 
 
+# derive the trait and module-eigengene column sets dynamically so the plot
+# does not break if the number of detected modules changes
+trait_names <- colnames(traits)
+module_names <- setdiff(names(heatmap.data), trait_names)
+
 CorLevelPlot(heatmap.data,
-             x = names(heatmap.data)[18:22],
-             y = names(heatmap.data)[1:17],
+             x = trait_names,
+             y = module_names,
              col = c("blue1", "skyblue", "white", "pink", "red"))
 
 ```
-the level of significance is indicated by the level of astrects. What are the genes or cluster of genes that has significant association with covid-19 individuals. 
+the level of significance is indicated by the level of asterisks. What are the genes or cluster of genes that have significant association with covid-19 individuals.
 
 ```{r}
 module.gene.mapping <- as.data.frame(bwnet$colors)
-module.gene.mapping %>% 
-  filter(`bwnet$colors` == 'turquoise') %>% 
-  rownames()
+# move gene IDs to a column first, because dplyr::filter drops row names
+module.gene.mapping %>%
+  rownames_to_column('gene') %>%
+  filter(`bwnet$colors` == 'turquoise') %>%
+  pull(gene)
 
 ```
 
@@ -310,10 +324,11 @@ gene.signf.corr <- cor(norm.counts, traits$data.Severe.vs.all, use = 'p')
 gene.signf.corr.pvals <- corPvalueStudent(gene.signf.corr, nSamples)
 
 
-top.genes <- gene.signf.corr.pvals %>% 
-  as.data.frame() %>% 
-  arrange(V1) %>% 
-  head(25) # the genes which are assoiated with severse covid-19 cases
+top.genes <- gene.signf.corr.pvals %>%
+  as.data.frame() %>%
+  rownames_to_column('gene') %>% # keep the gene IDs; arrange() drops row names
+  arrange(V1) %>%
+  head(25) # the genes which are associated with severe covid-19 cases
 
 ```
 
