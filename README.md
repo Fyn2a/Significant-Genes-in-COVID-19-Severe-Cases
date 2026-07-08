@@ -1,7 +1,7 @@
 # Significant Genes in COVID-19 Severe Cases
 
 A weighted gene co-expression network analysis (**WGCNA**) of bulk RNA-seq data
-that identifies gene modules — and the individual genes within them — whose
+that identifies gene modules and the individual genes within them whose
 expression is significantly associated with COVID-19 disease state and severity.
 
 ## Question
